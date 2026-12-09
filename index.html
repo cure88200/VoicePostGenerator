@@ -1216,8 +1216,6 @@
       let exportSourceNode = null;
       let exportVideoEncoder = null;
       let exportAudioEncoder = null;
-      let exportMuxer = null;
-      let exportProgressInterval = null;
       let exportFallbackRecorder = null;
       let exportFallbackRafId = null;
       let exportFallbackStream = null;
@@ -1235,31 +1233,9 @@
       let micStream = null;
       let micSourceNode = null;
 
-      let cachedVideoBlob = null;
-      let previewBgRecorder = null;
-      let previewBgChunks = [];
-      let previewBgStream = null;
-
       let micRecordStartTime = 0;
 
       const FIXED_FPS = 60;
-
-      function invalidateCache() {
-        cachedVideoBlob = null;
-        if (
-          isPlaying &&
-          previewBgRecorder &&
-          previewBgRecorder.state !== "inactive"
-        ) {
-          previewBgRecorder.onstop = null;
-          previewBgRecorder.stop();
-          previewBgRecorder = null;
-        }
-        if (previewBgStream) {
-          previewBgStream.getTracks().forEach((track) => track.stop());
-          previewBgStream = null;
-        }
-      }
 
       let iconImg = new Image();
       iconImg.crossOrigin = "anonymous";
@@ -1490,7 +1466,6 @@
         syncThemeToggleUI();
         updateComputedColors();
         drawWaveform();
-        invalidateCache();
         savePreferences();
       });
 
@@ -1499,7 +1474,6 @@
         syncThemeToggleUI();
         updateComputedColors();
         drawWaveform();
-        invalidateCache();
         savePreferences();
       });
 
@@ -1509,7 +1483,6 @@
           fontButtons.forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
           currentFontFamily = btn.dataset.font;
-          invalidateCache();
           savePreferences();
         });
       });
@@ -1520,7 +1493,6 @@
           layoutButtons.forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
           currentLayoutStyle = btn.dataset.layout;
-          invalidateCache();
           savePreferences();
         });
       });
@@ -1532,7 +1504,6 @@
         isRadioEffect = false;
         cleanBtn.classList.add("active");
         radioBtn.classList.remove("active");
-        invalidateCache();
         savePreferences();
       });
 
@@ -1540,19 +1511,16 @@
         isRadioEffect = true;
         radioBtn.classList.add("active");
         cleanBtn.classList.remove("active");
-        invalidateCache();
         savePreferences();
       });
 
       captionInput.addEventListener("input", (e) => {
         currentCaption = e.target.value;
-        invalidateCache();
         savePreferences();
       });
 
       usernameInput.addEventListener("input", (e) => {
         currentUsername = e.target.value.replace("@", "").trim();
-        invalidateCache();
         savePreferences();
       });
 
@@ -1569,7 +1537,6 @@
           ratioButtons.forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");
           setAspectRatio(btn.dataset.ratio);
-          invalidateCache();
           savePreferences();
         });
       });
@@ -1628,7 +1595,6 @@
 
           updateAudioStatus("file", file.name);
           initWaveformTrimmer(audioBuffer);
-          invalidateCache();
         } catch (err) {
           showToast("Failed to load audio: " + err.message);
         }
@@ -1724,7 +1690,6 @@
 
         extractedColors = [...defaultColors];
         updateSwatches();
-        invalidateCache();
         savePreferences();
       });
 
@@ -1732,7 +1697,6 @@
         hasLoadedIcon = true;
         clearImageBtn.style.display = "inline-flex";
         checkTransparencyAndExtractColors();
-        invalidateCache();
         savePreferences();
       };
 
@@ -1742,7 +1706,6 @@
         clearImageBtn.style.display = "none";
         extractedColors = [...defaultColors];
         updateSwatches();
-        invalidateCache();
         savePreferences();
       };
 
@@ -1967,7 +1930,6 @@
             }
 
             updateWaveformDisplay();
-            invalidateCache();
             if (isPlaying) stopPreview(false);
           };
 
@@ -2097,7 +2059,6 @@
         updateComputedColors();
         drawWaveform();
         updateDynamicFavicon();
-        invalidateCache();
       }
 
       function loadIcon(username) {
@@ -2133,7 +2094,6 @@
           updateComputedColors();
           drawWaveform();
           updateDynamicFavicon();
-          invalidateCache();
           savePreferences();
         });
       }
@@ -2146,7 +2106,6 @@
         updateComputedColors();
         drawWaveform();
         updateDynamicFavicon();
-        invalidateCache();
         savePreferences();
       });
 
@@ -2229,7 +2188,6 @@
 
             micRecordStartTime = performance.now();
             updateAudioStatus("mic", "Recording...");
-            invalidateCache();
 
             micRecorder.onstop = async () => {
               audioNameOverlay.style.color = "";
@@ -2245,7 +2203,6 @@
               const durText = formatPreciseTime(audioBuffer.duration);
               updateAudioStatus("mic", `Take ${durText}`);
               initWaveformTrimmer(audioBuffer);
-              invalidateCache();
 
               if (micStream) {
                 micStream.getTracks().forEach((track) => track.stop());
@@ -2701,8 +2658,6 @@
         if (!audioBuffer) return showToast("Please select or record audio.");
         if (isPlaying || isMicRecording) return;
 
-        invalidateCache();
-
         if (audioCtx.state === "suspended") await audioCtx.resume();
 
         startSynchronizedExport();
@@ -2863,11 +2818,6 @@
 
         activeExportId++;
 
-        if (exportProgressInterval) {
-          clearInterval(exportProgressInterval);
-          exportProgressInterval = null;
-        }
-
         if (
           exportFallbackRecorder &&
           exportFallbackRecorder.state !== "inactive"
@@ -2885,7 +2835,6 @@
         exportAudioEncoder = null;
 
         resetExportUI();
-        invalidateCache();
       }
 
       async function fixMp4Duration(blob, durationSec) {
@@ -3225,7 +3174,6 @@
           },
           fastStart: "in-memory",
         });
-        exportMuxer = muxer;
 
         const videoEncoder = new VideoEncoder({
           output: (chunk, meta) => {
@@ -3505,8 +3453,6 @@
           }
 
           if (!blob || !isExporting || myExportId !== activeExportId) return;
-
-          cachedVideoBlob = blob;
 
           downloadVideoBlob(blob, `voice_post_${Date.now()}.mp4`);
         } catch (e) {
