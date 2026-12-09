@@ -1220,6 +1220,7 @@
       let exportProgressInterval = null;
       let exportFallbackRecorder = null;
       let exportFallbackRafId = null;
+      let activeExportId = 0;
 
       let trimStartSec = 0;
       let trimEndSec = 0;
@@ -2613,8 +2614,88 @@
         startSynchronizedExport();
       });
 
+      /**
+       * WebCodecsエンコーダを安全にクローズする。
+       */
+      function closeEncoderSafely(encoder) {
+        if (!encoder || encoder.state === "closed") return;
+        try {
+          encoder.close();
+        } catch (e) {}
+      }
+
+      /**
+       * エクスポート開始時のUIロックとプログレス表示を設定する。
+       */
+      function lockExportUI() {
+        isExporting = true;
+        controlsWrapper.classList.add("locked");
+        waveformTrimContainer.classList.add("locked");
+        progressBarContainer.style.display = "block";
+        progressBarFill.style.width = "0%";
+        downloadIcon.style.display = "none";
+        cancelExportIcon.style.display = "block";
+        recordBtn.title = "Cancel export";
+        playBtn.disabled = true;
+        micRecordBtn.disabled = true;
+      }
+
+      /**
+       * エクスポート中のUIロックと表示状態を初期状態に戻す。
+       */
+      function resetExportUI() {
+        isPlaying = false;
+        isExporting = false;
+
+        controlsWrapper.classList.remove("locked");
+        waveformTrimContainer.classList.remove("locked");
+        progressBarContainer.style.display = "none";
+        progressBarFill.style.width = "0%";
+
+        downloadIcon.style.display = "block";
+        cancelExportIcon.style.display = "none";
+        recordBtn.title = "Export";
+
+        playBtn.disabled = false;
+        micRecordBtn.disabled = false;
+      }
+
+      /**
+       * WebCodecsの出力チャンクをMuxerへ追加する。
+       * Windows Chrome等ではchunk.durationがnullになる場合があるため、無効値時はRaw APIで長さを補間する。
+       */
+      function appendChunkToMuxer(
+        muxer,
+        chunk,
+        meta,
+        fallbackDurationUs,
+        kind,
+      ) {
+        const chunkMethod = kind === "video" ? "addVideoChunk" : "addAudioChunk";
+        const rawMethod =
+          kind === "video" ? "addVideoChunkRaw" : "addAudioChunkRaw";
+
+        if (Number.isFinite(chunk.duration) && chunk.duration >= 0) {
+          muxer[chunkMethod](chunk, meta);
+          return;
+        }
+
+        // addVideoChunk/addAudioChunkの第4引数はdurationではないためRaw APIを使用する
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        muxer[rawMethod](
+          data,
+          chunk.type,
+          chunk.timestamp,
+          fallbackDurationUs,
+          meta,
+        );
+      }
+
       function cancelSynchronizedExport() {
         if (!isExporting) return;
+
+        activeExportId++;
 
         if (exportProgressInterval) {
           clearInterval(exportProgressInterval);
@@ -2641,27 +2722,12 @@
           exportSourceNode = null;
         }
 
-        if (exportVideoEncoder && exportVideoEncoder.state !== "closed") {
-          exportVideoEncoder.close();
-        }
-        if (exportAudioEncoder && exportAudioEncoder.state !== "closed") {
-          exportAudioEncoder.close();
-        }
+        closeEncoderSafely(exportVideoEncoder);
+        closeEncoderSafely(exportAudioEncoder);
+        exportVideoEncoder = null;
+        exportAudioEncoder = null;
 
-        isPlaying = false;
-        isExporting = false;
-
-        controlsWrapper.classList.remove("locked");
-        waveformTrimContainer.classList.remove("locked");
-        progressBarContainer.style.display = "none";
-        progressBarFill.style.width = "0%";
-
-        downloadIcon.style.display = "block";
-        cancelExportIcon.style.display = "none";
-        recordBtn.title = "Export";
-
-        playBtn.disabled = false;
-        micRecordBtn.disabled = false;
+        resetExportUI();
         invalidateCache();
       }
 
@@ -2721,16 +2787,8 @@
       }
 
       async function startFallbackExport() {
-        isExporting = true;
-        controlsWrapper.classList.add("locked");
-        waveformTrimContainer.classList.add("locked");
-        progressBarContainer.style.display = "block";
-        progressBarFill.style.width = "0%";
-        downloadIcon.style.display = "none";
-        cancelExportIcon.style.display = "block";
-        recordBtn.title = "Cancel export";
-        playBtn.disabled = true;
-        micRecordBtn.disabled = true;
+        const myExportId = ++activeExportId;
+        lockExportUI();
 
         const duration = Math.max(0.1, trimEndSec - trimStartSec);
 
@@ -2770,7 +2828,7 @@
         let fallbackSmoothedVol = 0;
 
         function renderFallbackFrame() {
-          if (!isExporting) return;
+          if (!isExporting || myExportId !== activeExportId) return;
 
           const currentSec = audioCtx.currentTime - startCtxTime;
           const progress = Math.min(1, currentSec / duration);
@@ -2820,7 +2878,7 @@
             exportSourceNode = null;
           }
 
-          if (!isExporting) return;
+          if (!isExporting || myExportId !== activeExportId) return;
 
           const actualMime = exportFallbackRecorder.mimeType || "video/mp4";
           const ext = actualMime.includes("mp4") ? "mp4" : "webm";
@@ -2841,15 +2899,9 @@
           a.click();
           URL.revokeObjectURL(url);
 
-          isExporting = false;
-          controlsWrapper.classList.remove("locked");
-          waveformTrimContainer.classList.remove("locked");
-          progressBarContainer.style.display = "none";
-          downloadIcon.style.display = "block";
-          cancelExportIcon.style.display = "none";
-          recordBtn.title = "Export";
-          playBtn.disabled = false;
-          micRecordBtn.disabled = false;
+          if (myExportId === activeExportId) {
+            resetExportUI();
+          }
         };
 
         let isFallbackEnding = false;
@@ -2882,7 +2934,11 @@
 
         setTimeout(
           () => {
-            if (isExporting && !isFallbackEnding) {
+            if (
+              isExporting &&
+              myExportId === activeExportId &&
+              !isFallbackEnding
+            ) {
               finishFallbackRecording();
             }
           },
@@ -2892,6 +2948,286 @@
         exportFallbackRecorder.start(500);
         exportSourceNode.start(0, trimStartSec, duration);
         exportFallbackRafId = requestAnimationFrame(renderFallbackFrame);
+      }
+
+      /**
+       * VideoEncoder用の設定オブジェクトを生成する。
+       */
+      function createVideoEncoderConfig(hardwareAcceleration) {
+        const config = {
+          codec: "avc1.42E02A",
+          width: canvas.width,
+          height: canvas.height,
+          bitrate: 8000000,
+          avc: { format: "avc" },
+        };
+        if (hardwareAcceleration) {
+          config.hardwareAcceleration = hardwareAcceleration;
+        }
+        return config;
+      }
+
+      /**
+       * 指定したhardwareAcceleration設定がVideoEncoderでサポートされているか確認する。
+       */
+      async function isVideoConfigSupported(hardwareAcceleration) {
+        if (typeof VideoEncoder.isConfigSupported !== "function") {
+          return true;
+        }
+        try {
+          const support = await VideoEncoder.isConfigSupported(
+            createVideoEncoderConfig(hardwareAcceleration),
+          );
+          return Boolean(support && support.supported);
+        } catch (e) {
+          return false;
+        }
+      }
+
+      /**
+       * 利用可能なWebCodecsのhardwareAcceleration設定を判定する。
+       */
+      async function resolveWebCodecsAccel(sampleRate) {
+        if (typeof AudioEncoder.isConfigSupported === "function") {
+          try {
+            const audioSupport = await AudioEncoder.isConfigSupported({
+              codec: "mp4a.40.2",
+              sampleRate: sampleRate,
+              numberOfChannels: 2,
+              bitrate: 192000,
+            });
+            if (!audioSupport || !audioSupport.supported) return null;
+          } catch (e) {
+            return null;
+          }
+        }
+
+        if (await isVideoConfigSupported("no-preference")) {
+          return "no-preference";
+        }
+        if (await isVideoConfigSupported("prefer-software")) {
+          return "prefer-software";
+        }
+        return null;
+      }
+
+      /**
+       * 指定したhardwareAcceleration設定でWebCodecsエンコードおよびMP4生成を実行する。
+       */
+      async function runWebCodecsExport(
+        exportId,
+        renderedAudioBuffer,
+        totalAudioSamples,
+        duration,
+        sampleRate,
+        hardwareAcceleration,
+      ) {
+        const ch0 = renderedAudioBuffer.getChannelData(0);
+        const ch1 =
+          renderedAudioBuffer.numberOfChannels > 1
+            ? renderedAudioBuffer.getChannelData(1)
+            : ch0;
+
+        const defaultFrameDurationUs = Math.round(1000000 / FIXED_FPS);
+        const framesPerChunk = 1024;
+        const defaultAudioDurationUs = Math.round(
+          (framesPerChunk / sampleRate) * 1000000,
+        );
+
+        let encoderError = null;
+
+        const muxer = new Mp4Muxer.Muxer({
+          target: new Mp4Muxer.ArrayBufferTarget(),
+          video: { codec: "avc", width: canvas.width, height: canvas.height },
+          audio: {
+            codec: "aac",
+            sampleRate: sampleRate,
+            numberOfChannels: 2,
+          },
+          fastStart: "in-memory",
+        });
+        exportMuxer = muxer;
+
+        const videoEncoder = new VideoEncoder({
+          output: (chunk, meta) => {
+            try {
+              appendChunkToMuxer(
+                muxer,
+                chunk,
+                meta,
+                defaultFrameDurationUs,
+                "video",
+              );
+            } catch (err) {
+              console.error(err);
+              if (!encoderError) encoderError = err;
+            }
+          },
+          error: (e) => {
+            console.error(e);
+            if (!encoderError) encoderError = e;
+          },
+        });
+        exportVideoEncoder = videoEncoder;
+
+        const audioEncoder = new AudioEncoder({
+          output: (chunk, meta) => {
+            try {
+              appendChunkToMuxer(
+                muxer,
+                chunk,
+                meta,
+                defaultAudioDurationUs,
+                "audio",
+              );
+            } catch (err) {
+              console.error(err);
+              if (!encoderError) encoderError = err;
+            }
+          },
+          error: (e) => {
+            console.error(e);
+            if (!encoderError) encoderError = e;
+          },
+        });
+        exportAudioEncoder = audioEncoder;
+
+        try {
+          videoEncoder.configure(
+            createVideoEncoderConfig(hardwareAcceleration),
+          );
+
+          audioEncoder.configure({
+            codec: "mp4a.40.2",
+            sampleRate: sampleRate,
+            numberOfChannels: 2,
+            bitrate: 192000,
+          });
+
+          let audioOffset = 0;
+          while (audioOffset < totalAudioSamples) {
+            if (!isExporting || exportId !== activeExportId) return null;
+            if (encoderError) throw encoderError;
+
+            const framesToRead = Math.min(
+              framesPerChunk,
+              totalAudioSamples - audioOffset,
+            );
+            const audioDataBuffer = new Float32Array(framesToRead * 2);
+
+            audioDataBuffer.set(
+              ch0.subarray(audioOffset, audioOffset + framesToRead),
+              0,
+            );
+            audioDataBuffer.set(
+              ch1.subarray(audioOffset, audioOffset + framesToRead),
+              framesToRead,
+            );
+
+            const timestampUs = Math.round((audioOffset / sampleRate) * 1000000);
+            const audioData = new AudioData({
+              format: "f32-planar",
+              sampleRate: sampleRate,
+              numberOfFrames: framesToRead,
+              numberOfChannels: 2,
+              timestamp: timestampUs,
+              data: audioDataBuffer,
+            });
+
+            try {
+              audioEncoder.encode(audioData);
+            } catch (encodeErr) {
+              throw encoderError || encodeErr;
+            } finally {
+              audioData.close();
+            }
+            audioOffset += framesToRead;
+          }
+
+          const totalVideoFrames = Math.ceil(duration * FIXED_FPS);
+          let offlinePhase = 0;
+          let offlineSmoothedVol = 0;
+
+          for (let i = 0; i < totalVideoFrames; i++) {
+            if (!isExporting || exportId !== activeExportId) return null;
+            if (encoderError) throw encoderError;
+
+            const t = i / FIXED_FPS;
+            const sStart = Math.max(0, Math.floor(t * sampleRate) - 256);
+            const sEnd = Math.min(totalAudioSamples, sStart + 512);
+            let sum = 0;
+            for (let s = sStart; s < sEnd; s++) {
+              sum += Math.abs(ch0[s] || 0);
+            }
+            const rawVol = (sum / (sEnd - sStart || 1)) * 1.5;
+            const targetVol = Math.min(1.0, rawVol);
+            offlineSmoothedVol += (targetVol - offlineSmoothedVol) * 0.45;
+            offlinePhase += 0.035;
+
+            renderFrame(
+              ctx,
+              canvas.width,
+              canvas.height,
+              currentAspectRatio,
+              offlineSmoothedVol,
+              offlinePhase,
+              computedBgColor,
+              computedEffectColor,
+              videoMode === "dark",
+              currentUsername,
+              currentCaption,
+              currentLayoutStyle,
+              currentFontFamily,
+            );
+
+            const timestampUs = Math.round((i / FIXED_FPS) * 1000000);
+            const nextTimestampUs = Math.round(((i + 1) / FIXED_FPS) * 1000000);
+            const frameDurationUs = Math.max(1, nextTimestampUs - timestampUs);
+            // Windows Chromeのエンコーダがchunk.durationを正しく返せるようdurationを明示する
+            const frame = new VideoFrame(canvas, {
+              timestamp: timestampUs,
+              duration: frameDurationUs,
+            });
+            try {
+              videoEncoder.encode(frame, {
+                keyFrame: i % (FIXED_FPS * 2) === 0,
+              });
+            } catch (encodeErr) {
+              throw encoderError || encodeErr;
+            } finally {
+              frame.close();
+            }
+
+            progressBarFill.style.width = `${Math.min(100, Math.round(((i + 1) / totalVideoFrames) * 100))}%`;
+
+            if (videoEncoder.encodeQueueSize > 5) {
+              await new Promise((r) => setTimeout(r, 10));
+            }
+            if (i % 15 === 0) {
+              await new Promise((r) => requestAnimationFrame(r));
+            }
+          }
+
+          if (!isExporting || exportId !== activeExportId) return null;
+          if (encoderError) throw encoderError;
+
+          try {
+            await videoEncoder.flush();
+            if (encoderError) throw encoderError;
+            await audioEncoder.flush();
+            if (encoderError) throw encoderError;
+          } catch (flushErr) {
+            throw encoderError || flushErr;
+          }
+
+          muxer.finalize();
+          return new Blob([muxer.target.buffer], { type: "video/mp4" });
+        } finally {
+          closeEncoderSafely(videoEncoder);
+          closeEncoderSafely(audioEncoder);
+          if (exportVideoEncoder === videoEncoder) exportVideoEncoder = null;
+          if (exportAudioEncoder === audioEncoder) exportAudioEncoder = null;
+        }
       }
 
       async function startSynchronizedExport() {
@@ -2909,171 +3245,81 @@
           return;
         }
 
-        isExporting = true;
-        controlsWrapper.classList.add("locked");
-        waveformTrimContainer.classList.add("locked");
-        progressBarContainer.style.display = "block";
-        progressBarFill.style.width = "0%";
-        downloadIcon.style.display = "none";
-        cancelExportIcon.style.display = "block";
-        recordBtn.title = "Cancel export";
-        playBtn.disabled = true;
-        micRecordBtn.disabled = true;
-
-        const duration = Math.max(0.1, trimEndSec - trimStartSec);
-        const sampleRate = 48000;
-        const totalAudioSamples = Math.ceil(duration * sampleRate);
-
-        const offlineAudioCtx = new OfflineAudioContext(
-          2,
-          totalAudioSamples,
-          sampleRate,
-        );
-        const offlineSource = offlineAudioCtx.createBufferSource();
-        offlineSource.buffer = audioBuffer;
-
-        attachRadioEffects(
-          offlineSource,
-          offlineAudioCtx.destination,
-          offlineAudioCtx,
-        );
-        offlineSource.start(0, trimStartSec, duration);
-
-        const renderedAudioBuffer = await offlineAudioCtx.startRendering();
-        const ch0 = renderedAudioBuffer.getChannelData(0);
-        const ch1 =
-          renderedAudioBuffer.numberOfChannels > 1
-            ? renderedAudioBuffer.getChannelData(1)
-            : ch0;
-
-        exportMuxer = new Mp4Muxer.Muxer({
-          target: new Mp4Muxer.ArrayBufferTarget(),
-          video: { codec: "avc", width: canvas.width, height: canvas.height },
-          audio: {
-            codec: "aac",
-            sampleRate: sampleRate,
-            numberOfChannels: 2,
-          },
-          fastStart: "in-memory",
-        });
-
-        exportVideoEncoder = new VideoEncoder({
-          output: (chunk, meta) => exportMuxer.addVideoChunk(chunk, meta),
-          error: (e) => console.error(e),
-        });
-        exportVideoEncoder.configure({
-          codec: "avc1.42E02A",
-          width: canvas.width,
-          height: canvas.height,
-          bitrate: 8000000,
-          avc: { format: "avc" },
-        });
-
-        exportAudioEncoder = new AudioEncoder({
-          output: (chunk, meta) => exportMuxer.addAudioChunk(chunk, meta),
-          error: (e) => console.error(e),
-        });
-        exportAudioEncoder.configure({
-          codec: "mp4a.40.2",
-          sampleRate: sampleRate,
-          numberOfChannels: 2,
-          bitrate: 192000,
-        });
-
-        const framesPerChunk = 1024;
-        let audioOffset = 0;
-        while (audioOffset < totalAudioSamples) {
-          if (!isExporting) return;
-          const framesToRead = Math.min(
-            framesPerChunk,
-            totalAudioSamples - audioOffset,
-          );
-          const audioDataBuffer = new Float32Array(framesToRead * 2);
-
-          audioDataBuffer.set(
-            ch0.subarray(audioOffset, audioOffset + framesToRead),
-            0,
-          );
-          audioDataBuffer.set(
-            ch1.subarray(audioOffset, audioOffset + framesToRead),
-            framesToRead,
-          );
-
-          const timestampUs = Math.round((audioOffset / sampleRate) * 1000000);
-          const audioData = new AudioData({
-            format: "f32-planar",
-            sampleRate: sampleRate,
-            numberOfFrames: framesToRead,
-            numberOfChannels: 2,
-            timestamp: timestampUs,
-            data: audioDataBuffer,
-          });
-
-          exportAudioEncoder.encode(audioData);
-          audioData.close();
-          audioOffset += framesToRead;
-        }
-
-        const totalVideoFrames = Math.ceil(duration * FIXED_FPS);
-        let offlinePhase = 0;
-        let offlineSmoothedVol = 0;
-
-        for (let i = 0; i < totalVideoFrames; i++) {
-          if (!isExporting) return;
-
-          const t = i / FIXED_FPS;
-          const sStart = Math.max(0, Math.floor(t * sampleRate) - 256);
-          const sEnd = Math.min(totalAudioSamples, sStart + 512);
-          let sum = 0;
-          for (let s = sStart; s < sEnd; s++) {
-            sum += Math.abs(ch0[s] || 0);
-          }
-          const rawVol = (sum / (sEnd - sStart || 1)) * 1.5;
-          const targetVol = Math.min(1.0, rawVol);
-          offlineSmoothedVol += (targetVol - offlineSmoothedVol) * 0.45;
-          offlinePhase += 0.035;
-
-          renderFrame(
-            ctx,
-            canvas.width,
-            canvas.height,
-            currentAspectRatio,
-            offlineSmoothedVol,
-            offlinePhase,
-            computedBgColor,
-            computedEffectColor,
-            videoMode === "dark",
-            currentUsername,
-            currentCaption,
-            currentLayoutStyle,
-            currentFontFamily,
-          );
-
-          const timestampUs = Math.round((i / FIXED_FPS) * 1000000);
-          const frame = new VideoFrame(canvas, { timestamp: timestampUs });
-          exportVideoEncoder.encode(frame, {
-            keyFrame: i % (FIXED_FPS * 2) === 0,
-          });
-          frame.close();
-
-          progressBarFill.style.width = `${Math.min(100, Math.round(((i + 1) / totalVideoFrames) * 100))}%`;
-
-          if (exportVideoEncoder.encodeQueueSize > 5) {
-            await new Promise((r) => setTimeout(r, 10));
-          }
-          if (i % 15 === 0) {
-            await new Promise((r) => requestAnimationFrame(r));
-          }
-        }
+        const myExportId = ++activeExportId;
+        lockExportUI();
 
         try {
-          await exportVideoEncoder.flush();
-          await exportAudioEncoder.flush();
-          exportMuxer.finalize();
+          const duration = Math.max(0.1, trimEndSec - trimStartSec);
+          const sampleRate = 48000;
+          const totalAudioSamples = Math.ceil(duration * sampleRate);
 
-          const blob = new Blob([exportMuxer.target.buffer], {
-            type: "video/mp4",
-          });
+          const selectedAccel = await resolveWebCodecsAccel(sampleRate);
+          if (!isExporting || myExportId !== activeExportId) return;
+
+          if (!selectedAccel) {
+            // H.264/AACのWebCodecsエンコード非対応環境はMediaRecorderへフォールバックする
+            activeExportId++;
+            resetExportUI();
+            startFallbackExport();
+            return;
+          }
+
+          const offlineAudioCtx = new OfflineAudioContext(
+            2,
+            totalAudioSamples,
+            sampleRate,
+          );
+          const offlineSource = offlineAudioCtx.createBufferSource();
+          offlineSource.buffer = audioBuffer;
+
+          attachRadioEffects(
+            offlineSource,
+            offlineAudioCtx.destination,
+            offlineAudioCtx,
+          );
+          offlineSource.start(0, trimStartSec, duration);
+
+          const renderedAudioBuffer = await offlineAudioCtx.startRendering();
+          if (!isExporting || myExportId !== activeExportId) return;
+
+          let blob = null;
+          try {
+            blob = await runWebCodecsExport(
+              myExportId,
+              renderedAudioBuffer,
+              totalAudioSamples,
+              duration,
+              sampleRate,
+              selectedAccel,
+            );
+          } catch (firstErr) {
+            if (!isExporting || myExportId !== activeExportId) return;
+            // WindowsのGPU/ドライバ相性等でHWエンコードが失敗した場合はSWエンコードで再試行する
+            if (
+              selectedAccel !== "prefer-software" &&
+              (await isVideoConfigSupported("prefer-software"))
+            ) {
+              if (!isExporting || myExportId !== activeExportId) return;
+              console.warn(
+                "Retrying export with software video encoder:",
+                firstErr,
+              );
+              progressBarFill.style.width = "0%";
+              blob = await runWebCodecsExport(
+                myExportId,
+                renderedAudioBuffer,
+                totalAudioSamples,
+                duration,
+                sampleRate,
+                "prefer-software",
+              );
+            } else {
+              throw firstErr;
+            }
+          }
+
+          if (!blob || !isExporting || myExportId !== activeExportId) return;
+
           cachedVideoBlob = blob;
 
           const url = URL.createObjectURL(blob);
@@ -3083,18 +3329,16 @@
           a.click();
           URL.revokeObjectURL(url);
         } catch (e) {
-          console.error(e);
-          showToast("Export error occurred.");
+          if (isExporting && myExportId === activeExportId) {
+            console.error(e);
+            const errName = e && e.name ? e.name : "Error";
+            const errMessage = e && e.message ? e.message : String(e);
+            showToast(`Export error: ${errName} (${errMessage})`);
+          }
         } finally {
-          isExporting = false;
-          controlsWrapper.classList.remove("locked");
-          waveformTrimContainer.classList.remove("locked");
-          progressBarContainer.style.display = "none";
-          downloadIcon.style.display = "block";
-          cancelExportIcon.style.display = "none";
-          recordBtn.title = "Export";
-          playBtn.disabled = false;
-          micRecordBtn.disabled = false;
+          if (myExportId === activeExportId) {
+            resetExportUI();
+          }
         }
       }
 
