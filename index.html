@@ -801,8 +801,8 @@
         opacity: 1;
       }
     </style>
-    <script src="https://unpkg.com/fix-webm-duration"></script>
-    <script src="https://unpkg.com/mp4-muxer"></script>
+    <script src="https://unpkg.com/fix-webm-duration@1.0.6/fix-webm-duration.js"></script>
+    <script src="https://unpkg.com/mp4-muxer@5.2.2/build/mp4-muxer.js"></script>
   </head>
   <body>
     <div class="app-container" id="appContainer">
@@ -1220,6 +1220,8 @@
       let exportProgressInterval = null;
       let exportFallbackRecorder = null;
       let exportFallbackRafId = null;
+      let exportFallbackStream = null;
+      let exportFallbackTimeoutId = null;
       let activeExportId = 0;
 
       let trimStartSec = 0;
@@ -2692,6 +2694,78 @@
         );
       }
 
+      /**
+       * 生成した動画Blobをファイルとしてダウンロードさせる。
+       */
+      function downloadVideoBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.click();
+        // ダウンロード開始前にURLが破棄されるのを防ぐため遅延解放する
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+
+      /**
+       * エクスポートエラーの詳細をコンソール出力およびトースト通知する。
+       */
+      function notifyExportError(e) {
+        console.error(e);
+        const errName = e && e.name ? e.name : "Error";
+        const errMessage = e && e.message ? e.message : String(e);
+        showToast(`Export error: ${errName} (${errMessage})`);
+      }
+
+      /**
+       * 書き出し前に選択中のWebフォントの読み込み完了を待機する。
+       */
+      async function ensureExportFontLoaded(fontFamilyChoice, sampleText) {
+        if (!document.fonts || typeof document.fonts.load !== "function") {
+          return;
+        }
+        const fontSpec =
+          fontFamilyChoice === "mincho"
+            ? "500 24px 'Shippori Mincho'"
+            : fontFamilyChoice === "yomogi"
+              ? "400 24px 'Yomogi'"
+              : "500 24px 'Zen Kaku Gothic New'";
+        const textToLoad = (sampleText || "").trim() || "Aaあア亜";
+        try {
+          await Promise.race([
+            Promise.all([
+              document.fonts.load(fontSpec, textToLoad),
+              document.fonts.ready,
+            ]),
+            new Promise((resolve) => setTimeout(resolve, 2000)),
+          ]);
+        } catch (e) {}
+      }
+
+      /**
+       * フォールバック録画で使用したメディア資源を解放する。
+       */
+      function cleanupFallbackMedia() {
+        if (exportFallbackTimeoutId) {
+          clearTimeout(exportFallbackTimeoutId);
+          exportFallbackTimeoutId = null;
+        }
+        if (exportFallbackRafId) {
+          cancelAnimationFrame(exportFallbackRafId);
+          exportFallbackRafId = null;
+        }
+        if (exportFallbackStream) {
+          exportFallbackStream.getTracks().forEach((track) => track.stop());
+          exportFallbackStream = null;
+        }
+        if (exportSourceNode) {
+          try {
+            exportSourceNode.stop();
+          } catch (e) {}
+          exportSourceNode = null;
+        }
+      }
+
       function cancelSynchronizedExport() {
         if (!isExporting) return;
 
@@ -2707,20 +2781,11 @@
           exportFallbackRecorder.state !== "inactive"
         ) {
           exportFallbackRecorder.onstop = null;
+          exportFallbackRecorder.onerror = null;
           exportFallbackRecorder.stop();
-          exportFallbackRecorder = null;
         }
-        if (exportFallbackRafId) {
-          cancelAnimationFrame(exportFallbackRafId);
-          exportFallbackRafId = null;
-        }
-
-        if (exportSourceNode) {
-          try {
-            exportSourceNode.stop();
-          } catch (e) {}
-          exportSourceNode = null;
-        }
+        exportFallbackRecorder = null;
+        cleanupFallbackMedia();
 
         closeEncoderSafely(exportVideoEncoder);
         closeEncoderSafely(exportAudioEncoder);
@@ -2790,164 +2855,186 @@
         const myExportId = ++activeExportId;
         lockExportUI();
 
-        const duration = Math.max(0.1, trimEndSec - trimStartSec);
-
-        const destNode = audioCtx.createMediaStreamDestination();
-        exportSourceNode = audioCtx.createBufferSource();
-        exportSourceNode.buffer = audioBuffer;
-
-        const exportAnalyser = audioCtx.createAnalyser();
-        exportAnalyser.fftSize = 256;
-        exportAnalyser.smoothingTimeConstant = 0.45;
-
-        const preGain = audioCtx.createGain();
-        exportSourceNode.connect(preGain);
-        exportSourceNode.connect(exportAnalyser);
-        attachRadioEffects(preGain, destNode, audioCtx);
-
-        const canvasStream = canvas.captureStream(FIXED_FPS);
-        const combinedStream = new MediaStream([
-          ...canvasStream.getVideoTracks(),
-          ...destNode.stream.getAudioTracks(),
-        ]);
-
-        const mimeType = getOptimalMp4MimeType();
-        const recorderOptions = mimeType ? { mimeType } : {};
-        exportFallbackRecorder = new MediaRecorder(
-          combinedStream,
-          recorderOptions,
-        );
-        const fallbackChunks = [];
-
-        exportFallbackRecorder.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) fallbackChunks.push(e.data);
-        };
-
-        const startCtxTime = audioCtx.currentTime;
-        let fallbackPhase = 0;
-        let fallbackSmoothedVol = 0;
-
-        function renderFallbackFrame() {
+        try {
+          await ensureExportFontLoaded(
+            currentFontFamily,
+            `${currentCaption} ${currentUsername}`,
+          );
           if (!isExporting || myExportId !== activeExportId) return;
 
-          const currentSec = audioCtx.currentTime - startCtxTime;
-          const progress = Math.min(1, currentSec / duration);
-          progressBarFill.style.width = `${Math.round(progress * 100)}%`;
+          const duration = Math.max(0.1, trimEndSec - trimStartSec);
 
-          const freqData = new Uint8Array(exportAnalyser.frequencyBinCount);
-          exportAnalyser.getByteFrequencyData(freqData);
-          let sum = 0;
-          for (let i = 0; i < freqData.length; i++) sum += freqData[i];
-          const targetVol = sum / freqData.length / 255;
-          fallbackSmoothedVol += (targetVol - fallbackSmoothedVol) * 0.65;
-          fallbackPhase += 0.035;
+          const destNode = audioCtx.createMediaStreamDestination();
+          exportSourceNode = audioCtx.createBufferSource();
+          exportSourceNode.buffer = audioBuffer;
 
-          renderFrame(
-            ctx,
-            canvas.width,
-            canvas.height,
-            currentAspectRatio,
-            fallbackSmoothedVol,
-            fallbackPhase,
-            computedBgColor,
-            computedEffectColor,
-            videoMode === "dark",
-            currentUsername,
-            currentCaption,
-            currentLayoutStyle,
-            currentFontFamily,
+          const exportAnalyser = audioCtx.createAnalyser();
+          exportAnalyser.fftSize = 256;
+          exportAnalyser.smoothingTimeConstant = 0.45;
+
+          const preGain = audioCtx.createGain();
+          exportSourceNode.connect(preGain);
+          exportSourceNode.connect(exportAnalyser);
+          attachRadioEffects(preGain, destNode, audioCtx);
+
+          const canvasStream = canvas.captureStream(FIXED_FPS);
+          const combinedStream = new MediaStream([
+            ...canvasStream.getVideoTracks(),
+            ...destNode.stream.getAudioTracks(),
+          ]);
+          exportFallbackStream = combinedStream;
+
+          const mimeType = getOptimalMp4MimeType();
+          const recorderOptions = mimeType ? { mimeType } : {};
+          const recorder = new MediaRecorder(combinedStream, recorderOptions);
+          exportFallbackRecorder = recorder;
+          const fallbackChunks = [];
+
+          recorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) fallbackChunks.push(e.data);
+          };
+
+          const startCtxTime = audioCtx.currentTime;
+          let fallbackPhase = 0;
+          let fallbackSmoothedVol = 0;
+
+          function renderFallbackFrame() {
+            if (!isExporting || myExportId !== activeExportId) return;
+
+            const currentSec = audioCtx.currentTime - startCtxTime;
+            const progress = Math.min(1, currentSec / duration);
+            progressBarFill.style.width = `${Math.round(progress * 100)}%`;
+
+            const freqData = new Uint8Array(exportAnalyser.frequencyBinCount);
+            exportAnalyser.getByteFrequencyData(freqData);
+            let sum = 0;
+            for (let i = 0; i < freqData.length; i++) sum += freqData[i];
+            const targetVol = sum / freqData.length / 255;
+            fallbackSmoothedVol += (targetVol - fallbackSmoothedVol) * 0.65;
+            fallbackPhase += 0.035;
+
+            renderFrame(
+              ctx,
+              canvas.width,
+              canvas.height,
+              currentAspectRatio,
+              fallbackSmoothedVol,
+              fallbackPhase,
+              computedBgColor,
+              computedEffectColor,
+              videoMode === "dark",
+              currentUsername,
+              currentCaption,
+              currentLayoutStyle,
+              currentFontFamily,
+            );
+
+            if (currentSec < duration) {
+              exportFallbackRafId = requestAnimationFrame(renderFallbackFrame);
+            }
+          }
+
+          recorder.onerror = (event) => {
+            recorder.onstop = null;
+            cleanupFallbackMedia();
+            if (exportFallbackRecorder === recorder) {
+              exportFallbackRecorder = null;
+            }
+            if (isExporting && myExportId === activeExportId) {
+              const err =
+                (event && event.error) || new Error("Fallback recording failed");
+              notifyExportError(err);
+              resetExportUI();
+            }
+          };
+
+          recorder.onstop = async () => {
+            cleanupFallbackMedia();
+            if (exportFallbackRecorder === recorder) {
+              exportFallbackRecorder = null;
+            }
+
+            if (!isExporting || myExportId !== activeExportId) return;
+
+            try {
+              const actualMime = recorder.mimeType || "video/mp4";
+              const ext = actualMime.includes("mp4") ? "mp4" : "webm";
+              let blob = new Blob(fallbackChunks, { type: actualMime });
+
+              if (ext === "mp4") {
+                blob = await fixMp4Duration(blob, duration);
+              } else if (typeof fixWebmDuration !== "undefined") {
+                blob = await new Promise((resolve) => {
+                  fixWebmDuration(blob, duration * 1000, (fixed) =>
+                    resolve(fixed),
+                  );
+                });
+              }
+
+              if (!isExporting || myExportId !== activeExportId) return;
+              downloadVideoBlob(blob, `voice_post_${Date.now()}.${ext}`);
+            } catch (e) {
+              if (isExporting && myExportId === activeExportId) {
+                notifyExportError(e);
+              }
+            } finally {
+              if (myExportId === activeExportId) {
+                resetExportUI();
+              }
+            }
+          };
+
+          let isFallbackEnding = false;
+          function finishFallbackRecording() {
+            if (isFallbackEnding) return;
+            isFallbackEnding = true;
+
+            if (exportFallbackRafId) {
+              cancelAnimationFrame(exportFallbackRafId);
+              exportFallbackRafId = null;
+            }
+
+            if (destNode && destNode.stream) {
+              destNode.stream
+                .getAudioTracks()
+                .forEach((t) => (t.enabled = false));
+            }
+
+            if (recorder.state !== "inactive") {
+              recorder.stop();
+            }
+          }
+
+          exportSourceNode.onended = () => {
+            finishFallbackRecording();
+          };
+
+          exportFallbackTimeoutId = setTimeout(
+            () => {
+              if (
+                isExporting &&
+                myExportId === activeExportId &&
+                !isFallbackEnding
+              ) {
+                finishFallbackRecording();
+              }
+            },
+            duration * 1000 + 400,
           );
 
-          if (currentSec < duration) {
-            exportFallbackRafId = requestAnimationFrame(renderFallbackFrame);
+          recorder.start(500);
+          exportSourceNode.start(0, trimStartSec, duration);
+          exportFallbackRafId = requestAnimationFrame(renderFallbackFrame);
+        } catch (e) {
+          cleanupFallbackMedia();
+          exportFallbackRecorder = null;
+          if (isExporting && myExportId === activeExportId) {
+            notifyExportError(e);
           }
-        }
-
-        exportFallbackRecorder.onstop = async () => {
-          if (exportFallbackRafId) {
-            cancelAnimationFrame(exportFallbackRafId);
-            exportFallbackRafId = null;
-          }
-          if (combinedStream) {
-            combinedStream.getTracks().forEach((track) => track.stop());
-          }
-          if (exportSourceNode) {
-            try {
-              exportSourceNode.stop();
-            } catch (e) {}
-            exportSourceNode = null;
-          }
-
-          if (!isExporting || myExportId !== activeExportId) return;
-
-          const actualMime = exportFallbackRecorder.mimeType || "video/mp4";
-          const ext = actualMime.includes("mp4") ? "mp4" : "webm";
-          let blob = new Blob(fallbackChunks, { type: actualMime });
-
-          if (ext === "mp4") {
-            blob = await fixMp4Duration(blob, duration);
-          } else if (typeof fixWebmDuration !== "undefined") {
-            blob = await new Promise((resolve) => {
-              fixWebmDuration(blob, duration * 1000, (fixed) => resolve(fixed));
-            });
-          }
-
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `voice_post_${Date.now()}.${ext}`;
-          a.click();
-          URL.revokeObjectURL(url);
-
           if (myExportId === activeExportId) {
             resetExportUI();
           }
-        };
-
-        let isFallbackEnding = false;
-        function finishFallbackRecording() {
-          if (isFallbackEnding) return;
-          isFallbackEnding = true;
-
-          if (exportFallbackRafId) {
-            cancelAnimationFrame(exportFallbackRafId);
-            exportFallbackRafId = null;
-          }
-
-          if (destNode && destNode.stream) {
-            destNode.stream
-              .getAudioTracks()
-              .forEach((t) => (t.enabled = false));
-          }
-
-          if (
-            exportFallbackRecorder &&
-            exportFallbackRecorder.state !== "inactive"
-          ) {
-            exportFallbackRecorder.stop();
-          }
         }
-
-        exportSourceNode.onended = () => {
-          finishFallbackRecording();
-        };
-
-        setTimeout(
-          () => {
-            if (
-              isExporting &&
-              myExportId === activeExportId &&
-              !isFallbackEnding
-            ) {
-              finishFallbackRecording();
-            }
-          },
-          duration * 1000 + 400,
-        );
-
-        exportFallbackRecorder.start(500);
-        exportSourceNode.start(0, trimStartSec, duration);
-        exportFallbackRafId = requestAnimationFrame(renderFallbackFrame);
       }
 
       /**
@@ -3238,7 +3325,8 @@
         const supportsWebCodecs =
           !isIOS &&
           typeof VideoEncoder !== "undefined" &&
-          typeof AudioEncoder !== "undefined";
+          typeof AudioEncoder !== "undefined" &&
+          typeof Mp4Muxer !== "undefined";
 
         if (!supportsWebCodecs) {
           startFallbackExport();
@@ -3249,6 +3337,12 @@
         lockExportUI();
 
         try {
+          await ensureExportFontLoaded(
+            currentFontFamily,
+            `${currentCaption} ${currentUsername}`,
+          );
+          if (!isExporting || myExportId !== activeExportId) return;
+
           const duration = Math.max(0.1, trimEndSec - trimStartSec);
           const sampleRate = 48000;
           const totalAudioSamples = Math.ceil(duration * sampleRate);
@@ -3322,18 +3416,10 @@
 
           cachedVideoBlob = blob;
 
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `voice_post_${Date.now()}.mp4`;
-          a.click();
-          URL.revokeObjectURL(url);
+          downloadVideoBlob(blob, `voice_post_${Date.now()}.mp4`);
         } catch (e) {
           if (isExporting && myExportId === activeExportId) {
-            console.error(e);
-            const errName = e && e.name ? e.name : "Error";
-            const errMessage = e && e.message ? e.message : String(e);
-            showToast(`Export error: ${errName} (${errMessage})`);
+            notifyExportError(e);
           }
         } finally {
           if (myExportId === activeExportId) {
