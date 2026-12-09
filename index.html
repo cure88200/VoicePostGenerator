@@ -3004,12 +3004,20 @@
 
               if (ext === "mp4") {
                 blob = await fixMp4Duration(blob, duration);
-              } else if (typeof fixWebmDuration !== "undefined") {
-                blob = await new Promise((resolve) => {
-                  fixWebmDuration(blob, duration * 1000, (fixed) =>
-                    resolve(fixed),
-                  );
-                });
+              } else {
+                const fixWebmFn =
+                  typeof ysFixWebmDuration === "function"
+                    ? ysFixWebmDuration
+                    : typeof fixWebmDuration === "function"
+                      ? fixWebmDuration
+                      : null;
+                if (fixWebmFn) {
+                  blob = await new Promise((resolve) => {
+                    fixWebmFn(blob, duration * 1000, (fixed) =>
+                      resolve(fixed),
+                    );
+                  });
+                }
               }
 
               if (!isExporting || myExportId !== activeExportId) return;
