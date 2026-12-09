@@ -1374,79 +1374,94 @@
         } catch (e) {}
       }
 
+      const VALID_ASPECT_RATIOS = ["1:1", "16:9", "9:16"];
+      const VALID_FONT_FAMILIES = ["gothic", "mincho", "yomogi"];
+      const VALID_VIDEO_MODES = ["light", "dark"];
+      const VALID_LAYOUT_STYLES = ["classic", "stack", "vertical"];
+
       function loadPreferences() {
         try {
           const raw = localStorage.getItem(STORAGE_KEY);
           if (!raw) return;
           const prefs = JSON.parse(raw);
 
-          if (prefs.username !== undefined) {
+          if (typeof prefs.username === "string") {
             usernameInput.value = prefs.username;
             currentUsername = prefs.username.replace("@", "").trim();
           }
 
           if (prefs.hasLoadedIcon) {
-            if (prefs.customIconBase64) {
+            if (typeof prefs.customIconBase64 === "string" && prefs.customIconBase64) {
               customIconBase64 = prefs.customIconBase64;
               iconImg.src = customIconBase64;
-            } else if (prefs.username) {
+            } else if (typeof prefs.username === "string" && prefs.username) {
               loadIcon(prefs.username);
             }
           }
 
-          if (prefs.caption !== undefined) {
+          if (typeof prefs.caption === "string") {
             captionInput.value = prefs.caption;
             currentCaption = prefs.caption;
           }
-          if (prefs.aspectRatio) {
-            setAspectRatio(prefs.aspectRatio);
-            document.querySelectorAll("[data-ratio]").forEach((btn) => {
-              btn.classList.toggle(
-                "active",
-                btn.dataset.ratio === prefs.aspectRatio,
-              );
-            });
-          }
-          if (prefs.fontFamily) {
-            currentFontFamily = prefs.fontFamily;
-            document.querySelectorAll("[data-font]").forEach((btn) => {
-              btn.classList.toggle(
-                "active",
-                btn.dataset.font === prefs.fontFamily,
-              );
-            });
-          }
-          if (prefs.videoMode) {
-            videoMode = prefs.videoMode;
-            syncThemeToggleUI();
-          }
-          if (prefs.layoutStyle) {
-            currentLayoutStyle = prefs.layoutStyle;
-            document.querySelectorAll("[data-layout]").forEach((btn) => {
-              btn.classList.toggle(
-                "active",
-                btn.dataset.layout === prefs.layoutStyle,
-              );
-            });
-          }
+
+          const ratio = VALID_ASPECT_RATIOS.includes(prefs.aspectRatio)
+            ? prefs.aspectRatio
+            : "1:1";
+          setAspectRatio(ratio);
+          document.querySelectorAll("[data-ratio]").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.ratio === ratio);
+          });
+
+          const font = VALID_FONT_FAMILIES.includes(prefs.fontFamily)
+            ? prefs.fontFamily
+            : "gothic";
+          currentFontFamily = font;
+          document.querySelectorAll("[data-font]").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.font === font);
+          });
+
+          videoMode = VALID_VIDEO_MODES.includes(prefs.videoMode)
+            ? prefs.videoMode
+            : "light";
+          syncThemeToggleUI();
+
+          const layout = VALID_LAYOUT_STYLES.includes(prefs.layoutStyle)
+            ? prefs.layoutStyle
+            : "classic";
+          currentLayoutStyle = layout;
+          document.querySelectorAll("[data-layout]").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.layout === layout);
+          });
+
           if (prefs.isRadioEffect !== undefined) {
-            isRadioEffect = prefs.isRadioEffect;
+            isRadioEffect = Boolean(prefs.isRadioEffect);
             cleanBtn.classList.toggle("active", !isRadioEffect);
             radioBtn.classList.toggle("active", isRadioEffect);
           }
-          if (prefs.customColorHex) {
+
+          const hasValidCustomHex =
+            typeof prefs.customColorHex === "string" &&
+            /^#[0-9a-fA-F]{6}$/.test(prefs.customColorHex);
+          if (hasValidCustomHex) {
             customPicker.value = prefs.customColorHex;
             customPickerWrapper.style.backgroundColor = prefs.customColorHex;
           }
+
           if (prefs.selectedSwatchIdx !== undefined) {
-            selectedSwatchIdx = prefs.selectedSwatchIdx;
-            if (selectedSwatchIdx === -1 && prefs.customColorHex) {
+            const idx = Number(prefs.selectedSwatchIdx);
+            if (idx === -1 && hasValidCustomHex) {
+              selectedSwatchIdx = -1;
               selectedBaseColor = hexToRgb(prefs.customColorHex);
             } else if (
-              selectedSwatchIdx >= 0 &&
-              extractedColors[selectedSwatchIdx]
+              Number.isInteger(idx) &&
+              idx >= 0 &&
+              extractedColors[idx]
             ) {
-              selectedBaseColor = { ...extractedColors[selectedSwatchIdx] };
+              selectedSwatchIdx = idx;
+              selectedBaseColor = { ...extractedColors[idx] };
+            } else {
+              selectedSwatchIdx = 0;
+              selectedBaseColor = { ...extractedColors[0] };
             }
             setActiveSwatch(selectedSwatchIdx);
           }
@@ -1682,6 +1697,11 @@
 
       audioInput.addEventListener("change", async (e) => {
         const file = e.target.files[0];
+        // 同じファイルを再選択した場合でもchangeが発火するようにリセットする
+        e.target.value = "";
+        if (!file) return;
+        if (isExporting || isMicRecording) return;
+        if (isPlaying) stopPreview(false);
         await processAudioFile(file);
       });
 
@@ -1689,6 +1709,8 @@
         .getElementById("imageInput")
         .addEventListener("change", async (e) => {
           const file = e.target.files[0];
+          e.target.value = "";
+          if (!file) return;
           await processImageFile(file);
         });
 
@@ -1933,13 +1955,14 @@
             norm = Math.max(0, Math.min(1, norm));
 
             const totalDur = audioBuffer.duration;
+            const minGap = Math.min(0.2, totalDur);
             let time = norm * totalDur;
 
             if (isStart) {
-              time = Math.min(time, trimEndSec - 0.2);
+              time = Math.min(time, trimEndSec - minGap);
               trimStartSec = Math.max(0, time);
             } else {
-              time = Math.max(time, trimStartSec + 0.2);
+              time = Math.max(time, trimStartSec + minGap);
               trimEndSec = Math.min(totalDur, time);
             }
 
@@ -2281,7 +2304,9 @@
 
       function stopPreview(isFinished = false) {
         if (currentSourceNode) {
-          currentSourceNode.stop();
+          try {
+            currentSourceNode.stop();
+          } catch (e) {}
           currentSourceNode = null;
         }
         isPlaying = false;
@@ -2311,6 +2336,57 @@
         if (ratio === "16:9") return minDim * 0.23;
         if (ratio === "9:16") return minDim * 0.25;
         return minDim * 0.165;
+      }
+
+      /**
+       * Canvasの最大幅に収まるようにテキストを複数行に折り返す。
+       */
+      function wrapCanvasText(targetCtx, text, maxWidth) {
+        const paragraphs = text.split(/\r?\n/);
+        const lines = [];
+
+        for (const para of paragraphs) {
+          if (!para) {
+            lines.push("");
+            continue;
+          }
+          let currentLine = "";
+          let lastSpaceIdx = -1;
+          const chars = Array.from(para);
+
+          for (let i = 0; i < chars.length; i++) {
+            const ch = chars[i];
+            const candidate = currentLine + ch;
+            if (
+              currentLine.length > 0 &&
+              targetCtx.measureText(candidate).width > maxWidth
+            ) {
+              if (
+                lastSpaceIdx > 0 &&
+                currentLine.slice(0, lastSpaceIdx).trim().length > 0 &&
+                ch !== " "
+              ) {
+                lines.push(currentLine.slice(0, lastSpaceIdx));
+                currentLine = currentLine.slice(lastSpaceIdx + 1) + ch;
+                lastSpaceIdx = currentLine.lastIndexOf(" ");
+              } else {
+                lines.push(currentLine);
+                currentLine = ch === " " ? "" : ch;
+                lastSpaceIdx = -1;
+              }
+            } else {
+              currentLine = candidate;
+              if (ch === " ") {
+                lastSpaceIdx = currentLine.length - 1;
+              }
+            }
+          }
+          if (currentLine.length > 0) {
+            lines.push(currentLine);
+          }
+        }
+
+        return lines;
       }
 
       function renderFrame(
@@ -2443,13 +2519,23 @@
           ? "rgba(255, 255, 255, 0.28)"
           : "rgba(0, 0, 0, 0.24)";
 
+        const captionMaxWidth = Math.max(100, width - padding * 2);
+        const captionLineHeight = captionFontSize * 1.38;
+
         if (layoutStyle === "classic") {
           if (caption && caption.trim()) {
             targetCtx.font = `500 ${captionFontSize}px ${targetFontFamily}`;
             targetCtx.textAlign = "left";
             targetCtx.textBaseline = "top";
             targetCtx.fillStyle = captionColor;
-            targetCtx.fillText(caption.trim(), padding, padding);
+            const lines = wrapCanvasText(
+              targetCtx,
+              caption.trim(),
+              captionMaxWidth,
+            );
+            lines.forEach((line, idx) => {
+              targetCtx.fillText(line, padding, padding + idx * captionLineHeight);
+            });
           }
 
           if (username) {
@@ -2489,11 +2575,17 @@
           if (caption && caption.trim()) {
             targetCtx.font = `500 ${captionFontSize}px ${targetFontFamily}`;
             targetCtx.fillStyle = captionColor;
-            targetCtx.fillText(
+            const lines = wrapCanvasText(
+              targetCtx,
               caption.trim(),
-              padding,
-              height - curBottomOffset - 4,
+              captionMaxWidth,
             );
+            const baseBottomY = height - curBottomOffset - 4;
+            lines.forEach((line, idx) => {
+              const lineY =
+                baseBottomY - (lines.length - 1 - idx) * captionLineHeight;
+              targetCtx.fillText(line, padding, lineY);
+            });
           }
         } else if (layoutStyle === "vertical") {
           const vSmallFontSize = Math.max(11, Math.round(minDim * 0.024));
